@@ -4,117 +4,54 @@ const { Server } = require("socket.io");
 const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
-const session = require("express-session");
-const passport = require("passport");
-const { Strategy: GoogleStrategy } = require("passport-google-oauth20");
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
-
-app.use(express.json());
-app.use(express.static(__dirname));
+const io = new Server(server, {
+  cors: { origin: "*" }
+});
 
 const PORT = process.env.PORT || 10000;
-
-const BASE_URL = process.env.BASE_URL || `http://localhost:${PORT}`;
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
-const GOOGLE_CALLBACK_URL =
-  process.env.GOOGLE_CALLBACK_URL || `${BASE_URL}/auth/google/callback`;
-const ADMIN_GOOGLE_EMAIL = process.env.ADMIN_GOOGLE_EMAIL || "";
-
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
-const ADMIN_START_BALANCE = Number(
-  process.env.ADMIN_START_BALANCE || 1000000000
-);
-
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "data.json");
+const START_BALANCE = Number(process.env.GUEST_START_BALANCE || 10000);
+const ADMIN_START_BALANCE = Number(process.env.ADMIN_START_BALANCE || 1000000000);
 
 app.set("trust proxy", 1);
+app.use(express.json());
 
-app.use(
-  session({
-    name: "rugverse.sid",
-    secret: process.env.SESSION_SECRET || "dev-only-change-me",
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: "lax",
-      maxAge: 1000 * 60 * 60 * 24
-    }
-  })
-);
+// ---------- session ----------
+const session = require("express-session");
+app.use(session({
+  secret: process.env.SESSION_SECRET || "dev-temp-change-me",
+  resave: false,
+  saveUninitialized: false,
+  name: "rug.sid",
+  cookie: {
+    secure: "auto",
+    sameSite: "lax",
+    maxAge: 1000 * 60 * 60 * 24 * 30
+  }
+}));
 
-app.use(passport.initialize());
-app.use(passport.session());
-
-passport.serializeUser((user, done) => {
-  done(null, user);
-});
-
-passport.deserializeUser((user, done) => {
-  done(null, user);
-});
-
-if (GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET) {
-  passport.use(
-    new GoogleStrategy(
-      {
-        clientID: GOOGLE_CLIENT_ID,
-        clientSecret: GOOGLE_CLIENT_SECRET,
-        callbackURL: GOOGLE_CALLBACK_URL,
-        proxy: true
-      },
-      (accessToken, refreshToken, profile, done) => {
-        const email = profile.emails?.[0]?.value || "";
-        const isAdmin = email !== "" && email === ADMIN_GOOGLE_EMAIL;
-
-        return done(null, {
-          googleId: profile.id,
-          email,
-          username: profile.displayName || "google_player",
-          avatar: profile.photos?.[0]?.value || "",
-          isAdmin
-        });
-      }
-    )
-  );
-} else {
-  console.log("Google OAuth 尚未設定，/auth/google 會停用");
-}
-
-// -------------------- 資料 --------------------
-const users = new Map(); // userKey -> user
-const tokens = new Map(); // token -> userKey
+// ---------- 資料 ----------
+const users = new Map();
 const coins = new Map();
 const trades = [];
-const positions = new Map(); // userKey:coinId -> position
-
-let saveTimer = null;
+const positions = new Map();
 
 function safeUser(u) {
+  if (!u) return null;
   return {
+    id: u.id,
     username: u.username,
-    balance: u.balance,
-    isAdmin: !!u.isAdmin
+    isAdmin: !!u.isAdmin,
+    isGuest: !!u.isGuest,
+    balance: u.balance
   };
 }
 
-function userKeyOf(u) {
-  return u.googleId ? `google:${u.googleId}` : `local:${u.username}`;
-}
-
-function defaultData() {
-  return {
-    users: [],
-    coins: [],
-    trades: [],
-    positions: [],
-    savedAt: null
-  };
+function userKey(name) {
+  return "local:" + String(name).trim().toLowerCase();
 }
 
 function loadData() {
@@ -123,45 +60,21 @@ function loadData() {
       console.log("沒有 data.json，使用新資料");
       return;
     }
-
-    const raw = fs.readFileSync(DATA_FILE, "utf8");
-    const data = JSON.parse(raw);
-
-    if (Array.isArray(data.users)) {
-      for (const u of data.users) {
-        if (u && (u.googleId || u.username)) {
-          const key = u.googleId
-            ? `google:${u.googleId}`
-            : `local:${u.username}`;
-          users.set(key, u);
-        }
-      }
-    }
-
-    if (Array.isArray(data.coins)) {
-      for (const c of data.coins) {
-        if (c && c.id) coins.set(c.id, c);
-      }
-    }
-
-    if (Array.isArray(data.trades)) {
-      trades.push(...data.trades.slice(-500));
-    }
-
-    if (Array.isArray(data.positions)) {
-      for (const p of data.positions) {
-        if (p && p.userKey && p.coinId) {
-          positions.set(`${p.userKey}:${p.coinId}`, p);
-        }
-      }
-    }
-
-    console.log(
-      `載入完成：玩家 ${users.size}、幣 ${coins.size}、部位 ${positions.size}`
-    );
-  } catch (err) {
-    console.error("載入 data.json 失敗：", err);
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+    if (Array.isArray(raw.users)) raw.users.forEach(u => users.set(u.id, u));
+    if (Array.isArray(raw.coins)) raw.coins.forEach(c => coins.set(c.id, c));
+    if (Array.isArray(raw.positions)) raw.positions.forEach(p => positions.set(p.key, p));
+    if (Array.isArray(raw.trades)) trades.push(...raw.trades.slice(-500));
+    console.log(`載入：${users.size} 使用者，${coins.size} 幣`);
+  } catch (e) {
+    console.error("load error", e);
   }
+}
+
+let saveTimer = null;
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(saveData, 500);
 }
 
 function saveData() {
@@ -170,424 +83,301 @@ function saveData() {
       users: [...users.values()],
       coins: [...coins.values()],
       trades: trades.slice(-500),
-      positions: [...positions.values()],
-      savedAt: new Date().toISOString()
+      positions: [...positions.values()]
     };
-
     const tmp = DATA_FILE + ".tmp";
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+    fs.writeFileSync(tmp, JSON.stringify(data));
     fs.renameSync(tmp, DATA_FILE);
-  } catch (err) {
-    console.error("存檔失敗：", err);
+  } catch (e) {
+    console.error("save error", e);
   }
 }
 
-function scheduleSave() {
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    saveData();
-    saveTimer = null;
-  }, 500);
-}
-
-function getOrCreateGoogleUser(g) {
-  const key = `google:${g.googleId}`;
-  let user = users.get(key);
-
-  if (!user) {
-    user = {
-      username: g.username || "google_player",
-      googleId: g.googleId,
-      email: g.email,
-      balance: g.isAdmin ? ADMIN_START_BALANCE : 10000,
-      isAdmin: !!g.isAdmin,
-      password: null
-    };
-    users.set(key, user);
-    scheduleSave();
-  } else {
-    user.isAdmin = !!g.isAdmin;
-    if (g.email) user.email = g.email;
-    scheduleSave();
-  }
-
-  return user;
-}
-
-function getUser(req) {
-  if (req.user && req.user.googleId) {
-    return getOrCreateGoogleUser(req.user);
-  }
-
-  const token = (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-  const key = tokens.get(token);
-  return key ? users.get(key) : null;
-}
-
-function auth(req, res, next) {
-  const user = getUser(req);
-  if (!user) return res.status(401).json({ error: "請先登入" });
-  req.user = user;
-  next();
-}
-
-function snapshot() {
+// ---------- 市場 ----------
+function publicCoin(c) {
   return {
-    coins: [...coins.values()].map(c => ({ ...c })),
-    trades: trades.slice(-30),
-    players: users.size
+    id: c.id,
+    name: c.name,
+    symbol: c.symbol,
+    price: c.price,
+    supply: c.supply,
+    creatorId: c.creatorId
   };
 }
 
-function emitMarket() {
-  io.emit("market", snapshot());
+function allCoins() {
+  return [...coins.values()].map(publicCoin);
 }
 
 function calcPnl(pos, price) {
-  if (pos.side === "long") {
-    return (price - pos.entryPrice) * pos.amount;
+  const diff = pos.side === "long" ? price - pos.entryPrice : pos.entryPrice - price;
+  return diff * pos.amount;
+}
+
+function settlePosition(user, coinId, price) {
+  const key = `${user.id}:${coinId}`;
+  const pos = positions.get(key);
+  if (!pos) return null;
+
+  let pnl = calcPnl(pos, price);
+  if (pnl <= -pos.margin) {
+    pnl = -pos.margin;
+    user.balance += pnl;
+    positions.delete(key);
+    return { liquidated: true, pnl };
   }
-  return (pos.entryPrice - price) * pos.amount;
+  return { liquidated: false, pnl };
 }
 
-function settlePnl(pos, price) {
-  const pnl = calcPnl(pos, price);
-  return pnl <= -pos.margin ? -pos.margin : pnl;
+function checkLiquidation(user, coin) {
+  return settlePosition(user, coin.id, coin.price);
 }
 
-function isLiquidated(pos, price) {
-  return calcPnl(pos, price) <= -pos.margin;
-}
+// ---------- 進入／ID ----------
+app.post("/api/enter", (req, res) => {
+  try {
+    const rawName = String(req.body?.name || "").trim();
+    if (rawName.length < 2 || rawName.length > 20) {
+      return res.status(400).json({ ok: false, error: "ID 要 2～20 個字" });
+    }
 
-// -------------------- 路由 --------------------
-app.get("/", (req, res) => {
-  res.sendFile(path.join(__dirname, "index.html"));
+    const id = userKey(rawName);
+    let user = users.get(id);
+
+    if (!user) {
+      const isAdmin = rawName === "creator";
+      user = {
+        id,
+        username: rawName,
+        isAdmin,
+        isGuest: false,
+        balance: isAdmin ? ADMIN_START_BALANCE : START_BALANCE,
+        createdAt: Date.now()
+      };
+      users.set(id, user);
+      scheduleSave();
+    }
+
+    req.session.regenerate((err) => {
+      if (err) return res.status(500).json({ ok: false, error: "session 失敗" });
+      req.session.userId = id;
+      req.session.save((e) => {
+        if (e) return res.status(500).json({ ok: false, error: "session 儲存失敗" });
+        return res.json({ ok: true, user: safeUser(user) });
+      });
+    });
+  } catch (e) {
+    console.error(e);
+    return res.status(500).json({ ok: false, error: "進入失敗" });
+  }
 });
 
-app.get("/auth/google", (req, res, next) => {
-  if (!GOOGLE_CLIENT_ID || !GOOGLE_CLIENT_SECRET) {
-    return res.status(503).send("Google 登入尚未設定");
-  }
-  passport.authenticate("google", {
-    scope: ["profile", "email"]
-  })(req, res, next);
-});
+app.post("/api/guest", (req, res) => {
+  try {
+    const id = "guest:" + crypto.randomUUID();
+    const user = {
+      id,
+      username: "訪客" + Math.floor(Math.random() * 9000 + 1000),
+      isGuest: true,
+      balance: START_BALANCE,
+      createdAt: Date.now()
+    };
+    users.set(id, user);
 
-app.get(
-  "/auth/google/callback",
-  passport.authenticate("google", {
-    failureRedirect: "/?error=google_login"
-  }),
-  (req, res) => {
-    res.redirect("/");
+    req.session.regenerate((err) => {
+      if (err) return res.status(500).json({ ok: false, error: "session 失敗" });
+      req.session.userId = id;
+      return res.json({ ok: true, user: safeUser(user) });
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: "訪客失敗" });
   }
-);
+});
 
 app.get("/api/me", (req, res) => {
-  const user = getUser(req);
-  if (!user) return res.status(401).json({ error: "未登入" });
-  return res.json({ user: safeUser(user) });
+  const id = req.session.userId;
+  const user = id ? users.get(id) : null;
+  return res.json({ ok: !!user, user: safeUser(user) });
 });
 
 app.post("/api/logout", (req, res) => {
-  req.logout(() => {
-    req.session.destroy(() => {
-      res.clearCookie("rugverse.sid");
-      res.json({ success: true });
-    });
+  req.session.destroy(() => {
+    res.clearCookie("rug.sid");
+    res.json({ ok: true });
   });
 });
 
-app.get("/api/health", (_req, res) =>
-  res.json({ ok: true, name: "RUGVERSE-PRO" })
-);
-
-app.post("/api/register", (req, res) => {
-  const username = String(req.body.username || "").trim();
-  const password = String(req.body.password || "");
-
-  if (!/^[a-zA-Z0-9_]{3,18}$/.test(username) || password.length < 4) {
-    return res.status(400).json({
-      error: "帳號需 3–18 位英數或底線，密碼至少 4 位"
-    });
-  }
-
-  const key = `local:${username}`;
-  if (users.has(key)) {
-    return res.status(409).json({ error: "帳號已存在" });
-  }
-
-  const isAdmin =
-    ADMIN_PASSWORD !== "" &&
-    username === "creator" &&
-    password === ADMIN_PASSWORD;
-
-  const user = {
-    username,
-    password,
-    balance: isAdmin ? ADMIN_START_BALANCE : 10000,
-    isAdmin
-  };
-
-  users.set(key, user);
-
-  const token = crypto.randomBytes(24).toString("hex");
-  tokens.set(token, key);
-
-  scheduleSave();
-  res.json({ token, user: safeUser(user) });
+// ---------- 幣 ----------
+app.get("/api/coins", (req, res) => {
+  res.json({ ok: true, coins: allCoins() });
 });
 
-app.post("/api/login", (req, res) => {
-  const username = String(req.body.username || "").trim();
-  const password = String(req.body.password || "");
-  const key = `local:${username}`;
+app.post("/api/coins", (req, res) => {
+  const id = req.session.userId;
+  const user = id ? users.get(id) : null;
+  if (!user) return res.status(401).json({ ok: false, error: "未登入" });
 
-  let user = users.get(key);
+  const name = String(req.body?.name || "").trim();
+  const symbol = String(req.body?.symbol || "").trim().toUpperCase();
+  const supply = Number(req.body?.supply);
+  const price = Number(req.body?.price);
 
-  if (
-    !user &&
-    ADMIN_PASSWORD !== "" &&
-    username === "creator" &&
-    password === ADMIN_PASSWORD
-  ) {
-    user = {
-      username,
-      password,
-      balance: ADMIN_START_BALANCE,
-      isAdmin: true
-    };
-    users.set(key, user);
+  if (name.length < 2 || !/^[A-Z0-9]{2,10}$/.test(symbol)) {
+    return res.status(400).json({ ok: false, error: "名稱或代號錯誤" });
+  }
+  if (!Number.isFinite(supply) || supply <= 0 || !Number.isFinite(price) || price <= 0) {
+    return res.status(400).json({ ok: false, error: "供應量或價格錯誤" });
   }
 
-  if (!user || user.password !== password) {
-    return res.status(401).json({ error: "帳號或密碼錯誤" });
-  }
-
-  const token = crypto.randomBytes(24).toString("hex");
-  tokens.set(token, key);
-
-  scheduleSave();
-  res.json({ token, user: safeUser(user) });
-});
-
-app.get("/api/market", (_req, res) => res.json(snapshot()));
-
-app.post("/api/coins", auth, (req, res) => {
-  const name = String(req.body.name || "").trim();
-  const symbol = String(req.body.symbol || "").trim().toUpperCase();
-
-  if (name.length < 2 || name.length > 24) {
-    return res.status(400).json({ error: "名稱需 2–24 字" });
-  }
-
-  if (!/^[A-Z0-9]{2,8}$/.test(symbol)) {
-    return res.status(400).json({ error: "代號需 2–8 位英數" });
-  }
-
-  if ([...coins.values()].some(c => c.symbol === symbol)) {
-    return res.status(409).json({ error: "代號已存在" });
-  }
-
-  const id = crypto.randomUUID();
-  coins.set(id, {
-    id,
+  const coinId = crypto.randomUUID();
+  const coin = {
+    id: coinId,
     name,
     symbol,
-    creator: req.user.username,
-    price: 1,
-    supply: 1000000,
-    volume: 0,
-    history: [1]
-  });
-
+    price,
+    supply,
+    creatorId: user.id
+  };
+  coins.set(coinId, coin);
   scheduleSave();
-  emitMarket();
-  res.json({ ok: true });
+  io.emit("coin:new", publicCoin(coin));
+  return res.json({ ok: true, coin: publicCoin(coin) });
 });
 
-app.post("/api/trade", auth, (req, res) => {
-  const coin = coins.get(String(req.body.coinId || ""));
-  const side = req.body.side === "sell" ? "sell" : "buy";
-  const amount = Math.floor(Number(req.body.amount));
+// ---------- 現貨 ----------
+app.post("/api/trade", (req, res) => {
+  const id = req.session.userId;
+  const user = id ? users.get(id) : null;
+  if (!user) return res.status(401).json({ ok: false, error: "未登入" });
 
-  if (!coin || !Number.isFinite(amount) || amount < 1 || amount > 100000000) {
-    return res.status(400).json({ error: "交易資料不正確" });
+  const coin = coins.get(req.body?.coinId);
+  if (!coin) return res.status(404).json({ ok: false, error: "無此幣" });
+
+  const side = req.body?.side === "buy" ? "buy" : "sell";
+  const amount = Number(req.body?.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return res.status(400).json({ ok: false, error: "數量錯誤" });
   }
 
   const cost = amount * coin.price;
-
-  if (side === "buy" && req.user.balance < cost) {
-    return res.status(400).json({ error: "金幣不足" });
-  }
-
   if (side === "buy") {
-    req.user.balance -= cost;
-    coin.price *= 1 + Math.min(0.08, (amount / Math.max(coin.supply, 1)) * 0.2);
+    if (user.balance < cost) return res.status(400).json({ ok: false, error: "餘額不足" });
+    user.balance -= cost;
   } else {
-    req.user.balance += cost;
-    coin.price *= Math.max(
-      0.5,
-      1 - Math.min(0.08, (amount / Math.max(coin.supply, 1)) * 0.2)
-    );
+    if (amount > coin.supply) return res.status(400).json({ ok: false, error: "數量錯誤" });
+    user.balance += cost;
   }
 
-  coin.volume += amount;
-  coin.history.push(Number(coin.price.toFixed(6)));
-  if (coin.history.length > 60) coin.history.shift();
-
-  trades.push({
-    username: req.user.username,
-    symbol: coin.symbol,
+  const trade = {
+    id: crypto.randomUUID(),
+    coinId: coin.id,
     side,
     amount,
     price: coin.price,
-    at: Date.now()
-  });
+    userId: user.id,
+    time: Date.now()
+  };
+  trades.push(trade);
+  if (trades.length > 500) trades.shift();
 
   scheduleSave();
-  emitMarket();
-  res.json({ ok: true, user: safeUser(req.user), coin });
+  io.emit("trade", trade);
+  return res.json({ ok: true, user: safeUser(user), coin: publicCoin(coin) });
 });
 
-app.post("/api/leverage/open", auth, (req, res) => {
-  const coin = coins.get(String(req.body.coinId || ""));
-  const side = req.body.side === "short" ? "short" : "long";
-  const amount = Math.floor(Number(req.body.amount));
-  const leverage = Math.floor(Number(req.body.leverage));
+// ---------- 槓桿 ----------
+app.post("/api/leverage/open", (req, res) => {
+  const id = req.session.userId;
+  const user = id ? users.get(id) : null;
+  if (!user) return res.status(401).json({ ok: false, error: "未登入" });
 
-  if (!coin) return res.status(400).json({ error: "幣不存在" });
-  if (!Number.isFinite(amount) || amount < 1) {
-    return res.status(400).json({ error: "數量不正確" });
-  }
+  const coin = coins.get(req.body?.coinId);
+  if (!coin) return res.status(404).json({ ok: false, error: "無此幣" });
+
+  const side = req.body?.side === "short" ? "short" : "long";
+  const amount = Number(req.body?.amount);
+  const leverage = Number(req.body?.leverage);
+
+  if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ ok: false, error: "數量錯誤" });
   if (!Number.isInteger(leverage) || leverage < 1 || leverage > 33) {
-    return res.status(400).json({ error: "槓桿需為 1～33" });
+    return res.status(400).json({ ok: false, error: "槓桿 1～33" });
   }
 
   const notional = amount * coin.price;
   const margin = notional / leverage;
+  if (user.balance < margin) return res.status(400).json({ ok: false, error: "保證金不足" });
 
-  if (req.user.balance < margin) {
-    return res.status(400).json({ error: "保證金不足" });
-  }
-
-  const key = userKeyOf(req.user) + ":" + coin.id;
+  const key = `${user.id}:${coin.id}`;
   const existing = positions.get(key);
-
-  if (existing && existing.side !== side) {
-    return res.status(400).json({ error: "請先平倉反向部位" });
-  }
-
-  req.user.balance -= margin;
 
   if (existing) {
     const totalAmount = existing.amount + amount;
-    const totalNotional = existing.amount * existing.entryPrice + notional;
-    existing.entryPrice = totalNotional / totalAmount;
+    existing.entryPrice = (existing.entryPrice * existing.amount + coin.price * amount) / totalAmount;
     existing.amount = totalAmount;
     existing.margin += margin;
-    existing.leverage = Math.max(existing.leverage, leverage);
   } else {
     positions.set(key, {
-      username: req.user.username,
-      userKey: userKeyOf(req.user),
+      key,
+      userId: user.id,
       coinId: coin.id,
-      symbol: coin.symbol,
       side,
       amount,
       entryPrice: coin.price,
-      margin,
-      leverage,
-      openedAt: Date.now()
+      margin
     });
   }
 
-  if (side === "long") {
-    coin.price *= 1 + Math.min(0.05, (amount / Math.max(coin.supply, 1)) * 0.15);
-  } else {
-    coin.price *= Math.max(
-      0.6,
-      1 - Math.min(0.05, (amount / Math.max(coin.supply, 1)) * 0.15)
-    );
+  user.balance -= margin;
+  scheduleSave();
+  return res.json({ ok: true, user: safeUser(user) });
+});
+
+app.post("/api/leverage/close", (req, res) => {
+  const id = req.session.userId;
+  const user = id ? users.get(id) : null;
+  if (!user) return res.status(401).json({ ok: false, error: "未登入" });
+
+  const coin = coins.get(req.body?.coinId);
+  if (!coin) return res.status(404).json({ ok: false, error: "無此幣" });
+
+  const result = settlePosition(user, coin.id, coin.price);
+  if (!result) return res.status(400).json({ ok: false, error: "無部位" });
+
+  if (!result.liquidated) {
+    user.balance += Math.max(0, result.pnl) + positions.get(`${user.id}:${coin.id}`)?.margin || 0;
+    positions.delete(`${user.id}:${coin.id}`);
   }
-
-  coin.history.push(Number(coin.price.toFixed(6)));
-  if (coin.history.length > 60) coin.history.shift();
-
   scheduleSave();
-  emitMarket();
-  res.json({
-    ok: true,
-    user: safeUser(req.user),
-    position: positions.get(key)
-  });
+  return res.json({ ok: true, user: safeUser(user), result });
 });
 
-app.post("/api/leverage/close", auth, (req, res) => {
-  const coin = coins.get(String(req.body.coinId || ""));
-  if (!coin) return res.status(400).json({ error: "幣不存在" });
+app.get("/api/positions", (req, res) => {
+  const id = req.session.userId;
+  const user = id ? users.get(id) : null;
+  if (!user) return res.status(401).json({ ok: false, error: "未登入" });
 
-  const key = userKeyOf(req.user) + ":" + coin.id;
-  const pos = positions.get(key);
-  if (!pos) return res.status(400).json({ error: "沒有部位" });
-
-  const pnl = settlePnl(pos, coin.price);
-
-  req.user.balance += pos.margin + pnl;
-  if (req.user.balance < 0) req.user.balance = 0;
-
-  trades.push({
-    username: req.user.username,
-    symbol: pos.symbol,
-    side: "close_" + pos.side,
-    amount: pos.amount,
-    price: coin.price,
-    pnl: Number(pnl.toFixed(6)),
-    at: Date.now()
-  });
-
-  positions.delete(key);
-  scheduleSave();
-  emitMarket();
-
-  res.json({
-    ok: true,
-    user: safeUser(req.user),
-    pnl: Number(pnl.toFixed(6))
-  });
-});
-
-app.get("/api/positions", auth, (req, res) => {
-  const uk = userKeyOf(req.user);
   const list = [];
-
-  for (const [, p] of positions) {
-    if (p.userKey !== uk) continue;
-
+  for (const p of positions.values()) {
+    if (p.userId !== user.id) continue;
     const coin = coins.get(p.coinId);
-    const price = coin ? coin.price : p.entryPrice;
-
-    list.push({
-      ...p,
-      currentPrice: price,
-      pnl: Number(settlePnl(p, price).toFixed(6)),
-      liquidated: coin ? isLiquidated(p, price) : false
-    });
+    if (!coin) continue;
+    const pnl = calcPnl(p, coin.price);
+    list.push({ ...p, pnl, price: coin.price });
   }
-
-  res.json({ positions: list });
+  return res.json({ ok: true, positions: list });
 });
 
-app.get("*", (_req, res) => {
+// ---------- 靜態 ----------
+app.use(express.static(__dirname));
+app.get("*", (req, res) => {
   res.sendFile(path.join(__dirname, "index.html"));
 });
 
-io.on("connection", socket => {
-  socket.emit("market", snapshot());
+io.on("connection", (socket) => {
+  socket.emit("coins", allCoins());
 });
 
 loadData();
-
-server.listen(PORT, "0.0.0.0", () => {
+server.listen(PORT, () => {
   console.log(`RUGVERSE-PRO listening on ${PORT}`);
 });
