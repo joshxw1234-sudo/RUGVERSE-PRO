@@ -4,6 +4,7 @@ const { Server } = require("socket.io");
 const crypto = require("crypto");
 const path = require("path");
 const fs = require("fs");
+const session = require("express-session");
 
 const app = express();
 const server = http.createServer(app);
@@ -15,12 +16,11 @@ const PORT = process.env.PORT || 10000;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "data.json");
 const START_BALANCE = Number(process.env.GUEST_START_BALANCE || 10000);
 const ADMIN_START_BALANCE = Number(process.env.ADMIN_START_BALANCE || 1000000000);
+const ADMIN_ID = "930904";
 
 app.set("trust proxy", 1);
 app.use(express.json());
 
-// ---------- session ----------
-const session = require("express-session");
 app.use(session({
   secret: process.env.SESSION_SECRET || "dev-temp-change-me",
   resave: false,
@@ -39,6 +39,11 @@ const coins = new Map();
 const trades = [];
 const positions = new Map();
 
+function userKey(name) {
+  return "local:" + String(name).trim().toLowerCase();
+}
+
+// 自己用：可看到真實內部 ID
 function safeUser(u) {
   if (!u) return null;
   return {
@@ -50,8 +55,50 @@ function safeUser(u) {
   };
 }
 
-function userKey(name) {
-  return "local:" + String(name).trim().toLowerCase();
+// 給別人看：完全不含真實 ID
+function publicProfile(u) {
+  if (!u) return null;
+
+  const list = [];
+  for (const p of positions.values()) {
+    if (p.userId !== u.id) continue;
+    const coin = coins.get(p.coinId);
+    if (!coin) continue;
+
+    list.push({
+      coinId: coin.id,
+      coinName: coin.name,
+      symbol: coin.symbol,
+      side: p.side,
+      amount: p.amount,
+      entryPrice: p.entryPrice,
+      margin: p.margin,
+      price: coin.price,
+      pnl: calcPnl(p, coin.price)
+    });
+  }
+
+  return {
+    displayName: u.username,
+    balance: u.balance,
+    positions: list
+  };
+}
+
+function publicCoin(c) {
+  const creator = users.get(c.creatorId);
+  return {
+    id: c.id,
+    name: c.name,
+    symbol: c.symbol,
+    price: c.price,
+    supply: c.supply,
+    creatorName: creator ? creator.username : "未知"
+  };
+}
+
+function allCoins() {
+  return [...coins.values()].map(publicCoin);
 }
 
 function loadData() {
@@ -93,22 +140,7 @@ function saveData() {
   }
 }
 
-// ---------- 市場 ----------
-function publicCoin(c) {
-  return {
-    id: c.id,
-    name: c.name,
-    symbol: c.symbol,
-    price: c.price,
-    supply: c.supply,
-    creatorId: c.creatorId
-  };
-}
-
-function allCoins() {
-  return [...coins.values()].map(publicCoin);
-}
-
+// ---------- 市場計算 ----------
 function calcPnl(pos, price) {
   const diff = pos.side === "long" ? price - pos.entryPrice : pos.entryPrice - price;
   return diff * pos.amount;
@@ -129,11 +161,7 @@ function settlePosition(user, coinId, price) {
   return { liquidated: false, pnl };
 }
 
-function checkLiquidation(user, coin) {
-  return settlePosition(user, coin.id, coin.price);
-}
-
-// ---------- 進入／ID ----------
+// ---------- ID 直接進入 ----------
 app.post("/api/enter", (req, res) => {
   try {
     const rawName = String(req.body?.name || "").trim();
@@ -145,7 +173,7 @@ app.post("/api/enter", (req, res) => {
     let user = users.get(id);
 
     if (!user) {
-      const isAdmin = rawName === "creator";
+      const isAdmin = rawName === ADMIN_ID;
       user = {
         id,
         username: rawName,
@@ -179,6 +207,7 @@ app.post("/api/guest", (req, res) => {
       id,
       username: "訪客" + Math.floor(Math.random() * 9000 + 1000),
       isGuest: true,
+      isAdmin: false,
       balance: START_BALANCE,
       createdAt: Date.now()
     };
@@ -187,7 +216,9 @@ app.post("/api/guest", (req, res) => {
     req.session.regenerate((err) => {
       if (err) return res.status(500).json({ ok: false, error: "session 失敗" });
       req.session.userId = id;
-      return res.json({ ok: true, user: safeUser(user) });
+      req.session.save(() => {
+        return res.json({ ok: true, user: safeUser(user) });
+      });
     });
   } catch (e) {
     return res.status(500).json({ ok: false, error: "訪客失敗" });
@@ -198,6 +229,23 @@ app.get("/api/me", (req, res) => {
   const id = req.session.userId;
   const user = id ? users.get(id) : null;
   return res.json({ ok: !!user, user: safeUser(user) });
+});
+
+// 查別人：只給名字、餘額、持倉，不給真實 ID
+app.get("/api/profile", (req, res) => {
+  const name = String(req.query.name || "").trim();
+  if (!name) return res.status(400).json({ ok: false, error: "缺少名字" });
+
+  let target = null;
+  for (const u of users.values()) {
+    if (u.username === name) {
+      target = u;
+      break;
+    }
+  }
+
+  if (!target) return res.status(404).json({ ok: false, error: "找不到" });
+  return res.json({ ok: true, profile: publicProfile(target) });
 });
 
 app.post("/api/logout", (req, res) => {
@@ -285,7 +333,7 @@ app.post("/api/trade", (req, res) => {
   return res.json({ ok: true, user: safeUser(user), coin: publicCoin(coin) });
 });
 
-// ---------- 槓桿 ----------
+// ---------- 槓桿開倉 ----------
 app.post("/api/leverage/open", (req, res) => {
   const id = req.session.userId;
   const user = id ? users.get(id) : null;
@@ -332,6 +380,7 @@ app.post("/api/leverage/open", (req, res) => {
   return res.json({ ok: true, user: safeUser(user) });
 });
 
+// ---------- 平倉 ----------
 app.post("/api/leverage/close", (req, res) => {
   const id = req.session.userId;
   const user = id ? users.get(id) : null;
@@ -340,15 +389,28 @@ app.post("/api/leverage/close", (req, res) => {
   const coin = coins.get(req.body?.coinId);
   if (!coin) return res.status(404).json({ ok: false, error: "無此幣" });
 
-  const result = settlePosition(user, coin.id, coin.price);
-  if (!result) return res.status(400).json({ ok: false, error: "無部位" });
+  const key = `${user.id}:${coin.id}`;
+  const pos = positions.get(key);
+  if (!pos) return res.status(400).json({ ok: false, error: "無部位" });
 
-  if (!result.liquidated) {
-    user.balance += Math.max(0, result.pnl) + positions.get(`${user.id}:${coin.id}`)?.margin || 0;
-    positions.delete(`${user.id}:${coin.id}`);
+  const pnl = calcPnl(pos, coin.price);
+  let finalPnl = pnl;
+
+  if (pnl <= -pos.margin) {
+    finalPnl = -pos.margin;
+    user.balance += finalPnl;
+    positions.delete(key);
+  } else {
+    user.balance += pos.margin + pnl;
+    positions.delete(key);
   }
+
   scheduleSave();
-  return res.json({ ok: true, user: safeUser(user), result });
+  return res.json({
+    ok: true,
+    user: safeUser(user),
+    result: { liquidated: pnl <= -pos.margin, pnl: finalPnl }
+  });
 });
 
 app.get("/api/positions", (req, res) => {
