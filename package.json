@@ -2,12 +2,19 @@
   "name": "rugverse-pro",
   "version": "1.0.0",
   "private": true,
-  "description": "RUGVERSE-PRO multiplayer coin trading game prototype",
+  "description": "RUGVERSE-PRO multiplayer simulation",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
   "dependencies": {
     "express": "^4.21.2",
-    "socket.io": "^4.8.1"
+    "socket.io": "^4.8.1",
+    "express-session": "^1.18.0",
+    "passport": "^0.7.0",
+    "passport-google-oauth20": "^2.0.0"
   }
 }
