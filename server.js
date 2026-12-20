@@ -22,7 +22,7 @@ app.set("trust proxy", 1);
 app.use(express.json());
 
 app.use(session({
-  secret: process.env.SESSION_SECRET || "dev-temp-change-me",
+  secret: process.env.SESSION_SECRET || "dev-temp-change-me-930904",
   resave: false,
   saveUninitialized: false,
   name: "rug.sid",
@@ -33,7 +33,6 @@ app.use(session({
   }
 }));
 
-// ---------- 資料 ----------
 const users = new Map();
 const coins = new Map();
 const trades = [];
@@ -43,7 +42,6 @@ function userKey(name) {
   return "local:" + String(name).trim().toLowerCase();
 }
 
-// 自己用：可看到真實內部 ID
 function safeUser(u) {
   if (!u) return null;
   return {
@@ -55,7 +53,13 @@ function safeUser(u) {
   };
 }
 
-// 給別人看：完全不含真實 ID
+function calcPnl(pos, price) {
+  const diff = pos.side === "long"
+    ? price - pos.entryPrice
+    : pos.entryPrice - price;
+  return diff * pos.amount;
+}
+
 function publicProfile(u) {
   if (!u) return null;
 
@@ -140,28 +144,6 @@ function saveData() {
   }
 }
 
-// ---------- 市場計算 ----------
-function calcPnl(pos, price) {
-  const diff = pos.side === "long" ? price - pos.entryPrice : pos.entryPrice - price;
-  return diff * pos.amount;
-}
-
-function settlePosition(user, coinId, price) {
-  const key = `${user.id}:${coinId}`;
-  const pos = positions.get(key);
-  if (!pos) return null;
-
-  let pnl = calcPnl(pos, price);
-  if (pnl <= -pos.margin) {
-    pnl = -pos.margin;
-    user.balance += pnl;
-    positions.delete(key);
-    return { liquidated: true, pnl };
-  }
-  return { liquidated: false, pnl };
-}
-
-// ---------- ID 直接進入 ----------
 app.post("/api/enter", (req, res) => {
   try {
     const rawName = String(req.body?.name || "").trim();
@@ -231,7 +213,6 @@ app.get("/api/me", (req, res) => {
   return res.json({ ok: !!user, user: safeUser(user) });
 });
 
-// 查別人：只給名字、餘額、持倉，不給真實 ID
 app.get("/api/profile", (req, res) => {
   const name = String(req.query.name || "").trim();
   if (!name) return res.status(400).json({ ok: false, error: "缺少名字" });
@@ -255,7 +236,6 @@ app.post("/api/logout", (req, res) => {
   });
 });
 
-// ---------- 幣 ----------
 app.get("/api/coins", (req, res) => {
   res.json({ ok: true, coins: allCoins() });
 });
@@ -292,7 +272,6 @@ app.post("/api/coins", (req, res) => {
   return res.json({ ok: true, coin: publicCoin(coin) });
 });
 
-// ---------- 現貨 ----------
 app.post("/api/trade", (req, res) => {
   const id = req.session.userId;
   const user = id ? users.get(id) : null;
@@ -333,7 +312,6 @@ app.post("/api/trade", (req, res) => {
   return res.json({ ok: true, user: safeUser(user), coin: publicCoin(coin) });
 });
 
-// ---------- 槓桿開倉 ----------
 app.post("/api/leverage/open", (req, res) => {
   const id = req.session.userId;
   const user = id ? users.get(id) : null;
@@ -347,7 +325,7 @@ app.post("/api/leverage/open", (req, res) => {
   const leverage = Number(req.body?.leverage);
 
   if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ ok: false, error: "數量錯誤" });
-  if (!Number.isInteger(leverage) || leverage < 1 || leverage > 33) {
+  if (!Number.isInteger(leverage) || leverage ) || leverage < 1 || leverage > 33) {
     return res.status(400).json({ ok: false, error: "槓桿 1～33" });
   }
 
@@ -380,7 +358,6 @@ app.post("/api/leverage/open", (req, res) => {
   return res.json({ ok: true, user: safeUser(user) });
 });
 
-// ---------- 平倉 ----------
 app.post("/api/leverage/close", (req, res) => {
   const id = req.session.userId;
   const user = id ? users.get(id) : null;
@@ -429,7 +406,6 @@ app.get("/api/positions", (req, res) => {
   return res.json({ ok: true, positions: list });
 });
 
-// ---------- 靜態 ----------
 app.use(express.static(__dirname));
 app.get("*", (req, res) => {
   res.sendFile(path.join(__dirname, "index.html"));
