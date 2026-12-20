@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RUGVERSE PRO</title><script src="/socket.io/socket.io.js"></script>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#080d18;color:#e5e7eb;font:15px Arial,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;padding:16px 4%;background:#111827;border-bottom:1px solid #263449;position:sticky;top:0}
+h1{margin:0;color:#38bdf8;font-size:23px}.wrap{max-width:1200px;margin:24px auto;padding:0 16px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}.card{background:#111827;border:1px solid #263449;border-radius:14px;padding:18px;margin-bottom:16px}
+input,select,button{width:100%;padding:11px;margin:6px 0;border-radius:8px;border:1px solid #334155;background:#0b1220;color:#fff}
+button{background:#0369a1;border:0;font-weight:bold;cursor:pointer}button.secondary{background:#334155}button.danger{background:#991b1b}
+label{display:block;color:#94a3b8;margin-top:8px}.muted{color:#94a3b8}.green{color:#4ade80}.price{font-size:24px;color:#4ade80}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid #263449}th{color:#94a3b8}
+.row{display:flex;gap:8px}.row>*{flex:1}.hidden{display:none}.pill{display:inline-block;padding:4px 8px;background:#172554;border-radius:20px;color:#93c5fd}
+#toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#1e293b;padding:12px 18px;border-radius:10px;display:none;z-index:9}
+@media(max-width:600px){header{padding:12px}.row{flex-direction:column}}
+</style></head><body>
+<header><h1>RUGVERSE PRO</h1><div><span id="who" class="muted">尚未登入</span> <button id="logout" class="secondary hidden" style="width:auto">登出</button></div></header>
+<div class="wrap">
+<section id="auth" class="card" style="max-width:420px;margin:35px auto">
+<h2>進入市場</h2><p class="muted">註冊或登入，與其他玩家共用虛擬幣市場。</p>
+<label>帳號</label><input id="username" autocomplete="username" placeholder="3–18 位英數或底線">
+<label>密碼</label><input id="password" type="password" autocomplete="current-password" placeholder="至少 8 位">
+<div class="row"><button id="register">註冊</button><button id="login" class="secondary">登入</button></div>
+<p class="muted">第一個註冊的帳號會成為創辦人，初始資金 100,000,000 遊戲金幣；其他玩家初始資金 10,000。</p>
+</section>
+<main id="app" class="hidden">
+<div class="grid">
+<div class="card"><div class="muted">我的遊戲金幣</div><div class="price" id="cash">—</div><div class="muted">僅限本遊戲內使用，不具現金價值。</div></div>
+<div class="card"><div class="muted">市場幣種</div><div class="price" id="coinCount">0</div><div class="muted">所有玩家共用同一市場</div></div>
+<div class="card"><div class="muted">遊戲說明</div><p>現貨買賣、做多與做空。價格為遊戲模擬行情。</p></div>
+</div>
+<div class="grid">
+<section class="card"><h2>創建虛擬幣</h2><label>幣名</label><input id="coinName" placeholder="例如 Moon Cat"><label>代號</label><input id="coinSymbol" placeholder="例如 MCAT" maxlength="8"><button id="createCoin">創建幣種</button></section>
+<section class="card"><h2>現貨交易</h2><label>選擇幣種</label><select id="spotCoin"></select><label>數量</label><input id="spotQty" type="number" min="0.000001" step="any" value="100"><div class="row"><button id="buy">買入</button><button id="sell" class="danger">賣出</button></div></section>
+<section class="card"><h2>合約交易</h2><label>選擇幣種</label><select id="futureCoin"></select><label>數量</label><input id="futureQty" type="number" min="0.000001" step="any" value="100"><label>槓桿</label><select id="leverage"><option>1</option><option>2</option><option>5</option><option>10</option><option>20</option><option>50</option><option>100</option></select><div class="row"><button id="long">做多</button><button id="short" class="danger">做空</button></div></section>
+</div>
+<div class="grid">
+<section class="card"><h2>市場行情</h2><div style="overflow:auto"><table><thead><tr><th>代號</th><th>幣名</th><th>價格</th><th>創建者</th></tr></thead><tbody id="marketRows"></tbody></table></div></section>
+<section class="card"><h2>我的持倉</h2><div id="portfolio" class="muted">載入中…</div></section>
+<section class="card"><h2>玩家排行榜</h2><div id="leaders" class="muted">載入中…</div></section>
+<section class="card"><h2>最近成交</h2><div id="trades" class="muted">載入中…</div></section>
+</div></main></div><div id="toast"></div>
+<script>
+const $=id=>document.getElementById(id);let me=null,market={coins:[],leaders:[]};
+function toast(s){$('toast').textContent=s;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',2800)}
+async function api(url,body){const r=await fetch('/api'+url,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});const d=await r.json();if(!r.ok)throw Error(d.error||'請求失敗');return d}
+function show(){ $('auth').classList.toggle('hidden',!!me);$('app').classList.toggle('hidden',!me);$('logout').classList.toggle('hidden',!me);$('who').textContent=me?me.username:'尚未登入';if(me)refreshPortfolio()}
+async function refreshMe(){const d=await api('/me');me=d.user;show()}
+function renderMarket(data){market=data;$('coinCount').textContent=data.coins.length;$('marketRows').innerHTML=data.coins.map(c=>`<tr><td><b>${esc(c.symbol)}</b></td><td>${esc(c.name)}</td><td>${Number(c.price).toFixed(6)}</td><td>${esc(c.creator)}</td></tr>`).join('')||'<tr><td colspan="4">尚無幣種，建立第一個吧。</td></tr>';
+for(const id of ['spotCoin','futureCoin']){const old=$(id).value;$(id).innerHTML=data.coins.map(c=>`<option value="${c.id}">${esc(c.symbol)} — ${esc(c.name)} (${Number(c.price).toFixed(5)})</option>`).join('');if(old)$(id).value=old}
+$('leaders').innerHTML=data.leaders.map((u,i)=>`${i+1}. ${esc(u.username)} — ${Number(u.cash).toLocaleString()}<br>`).join('')}
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+async function refreshPortfolio(){if(!me)return;try{const d=await api('/portfolio');me=d.user;$('cash').textContent=Number(me.cash).toLocaleString(undefined,{maximumFractionDigits:2});$('portfolio').innerHTML='<b>現貨</b><br>'+ (d.holdings.map(h=>`${esc(h.symbol)}：${Number(h.quantity).toFixed(4)}（現價 ${Number(h.price).toFixed(5)}）`).join('<br>')||'尚無現貨')+'<br><br><b>合約</b><br>'+(d.positions.map(p=>`${esc(p.side==='long'?'多':'空')} ${esc(p.symbol)} ${p.quantity}｜${p.leverage}x｜保證金 ${Number(p.margin).toFixed(2)} <button class="secondary" style="width:auto" onclick="closePosition(${p.id})">平倉</button>`).join('<br>')||'尚無合約部位') }catch(e){toast(e.message)}}
+async function refreshTrades(){const t=await api('/trades');$('trades').innerHTML=t.map(x=>`${esc(x.username)} ${x.side==='buy'?'買入':'賣出'} ${esc(x.symbol)} ${Number(x.quantity).toFixed(3)} @ ${Number(x.price).toFixed(5)}`).join('<br>')||'尚無成交'}
+$('register').onclick=async()=>{try{await api('/register',{username:$('username').value,password:$('password').value});await refreshMe();toast('註冊成功')}catch(e){toast(e.message)}};
+$('login').onclick=async()=>{try{await api('/login',{username:$('username').value,password:$('password').value});await refreshMe();toast('登入成功')}catch(e){toast(e.message)}};
+$('logout').onclick=async()=>{await api('/logout',{});me=null;show()};
+$('createCoin').onclick=async()=>{try{await api('/coins',{name:$('coinName').value,symbol:$('coinSymbol').value});toast('創幣成功');$('coinName').value='';$('coinSymbol').value=''}catch(e){toast(e.message)}};
+async function spot(side){try{await api('/trade',{coinId:$('spotCoin').value,quantity:Number($('spotQty').value),side});toast('交易成功');await refreshPortfolio();await refreshTrades()}catch(e){toast(e.message)}}
+$('buy').onclick=()=>spot('buy');$('sell').onclick=()=>spot('sell');
+async function position(side){try{await api('/position',{coinId:$('futureCoin').value,quantity:Number($('futureQty').value),leverage:Number($('leverage').value),side});toast('合約開倉成功');await refreshPortfolio()}catch(e){toast(e.message)}}
+$('long').onclick=()=>position('long');$('short').onclick=()=>position('short');
+window.closePosition=async id=>{try{const d=await api('/position/close',{id});toast('平倉完成，損益 '+Number(d.pnl).toFixed(2));await refreshPortfolio()}catch(e){toast(e.message)}};
+const socket=io();socket.on('market',renderMarket);
+refreshMe().catch(()=>{});api('/market').then(renderMarket);refreshTrades().catch(()=>{});
+setInterval(()=>{if(me){refreshPortfolio();refreshTrades()}},8000);
+</script></body></html>
