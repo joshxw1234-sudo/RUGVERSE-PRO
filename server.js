@@ -2,12 +2,19 @@ const express = require("express");
 const http = require("http");
 const { Server } = require("socket.io");
 const crypto = require("crypto");
+const path = require("path");
+
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server);
 app.use(express.json());
-app.use(express.static("public"));
+app.use(express.static(__dirname));
+
+app.get("/", (req, res) => {
+  res.sendFile(path.join(__dirname, "index.html"));
+});
+
 
 const PORT = process.env.PORT || 10000;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "CHANGE_ME";
